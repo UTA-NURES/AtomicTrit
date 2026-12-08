@@ -45,6 +45,21 @@ class HydrogenConstants:
     nm   = 938.27208942e6        #mass of proton
 
 
+class LithiumConstants:
+    """Lithium isotope masses and package-native Li--Li reduced masses."""
+    masses_u = {6: 6.0151228874, 7: 7.0160034366}
+
+    @classmethod
+    def reduced_mass_u(cls, isotope_a, isotope_b):
+        ma = cls.masses_u[int(isotope_a)]
+        mb = cls.masses_u[int(isotope_b)]
+        return ma * mb / (ma + mb)
+
+    @classmethod
+    def reduced_mass_eV(cls, isotope_a, isotope_b):
+        return cls.reduced_mass_u(isotope_a, isotope_b) * DaltonInEV
+
+
 
 
 # Uncertainties

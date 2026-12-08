@@ -5,8 +5,10 @@
 import numpy as np
 import pandas as pd
 import os
-from scipy.interpolate import interp1d
+from functools import lru_cache
+from scipy.interpolate import interp1d, Akima1DInterpolator, CubicSpline, CubicHermiteSpline
 from AtomicTrit.constants import *
+from AtomicTrit import _lili_data
 
 path=os.path.dirname(os.path.abspath(__file__))
 
@@ -344,7 +346,7 @@ def HFD_B(R):
     return (V_SCF(R) + V_CORR(R)) * HartreeInEV
 
 
-#==============================================                                                                                                                            
+#==============================================
 # Meyer Frommhold potentials
 #==============================================
 #
@@ -365,7 +367,7 @@ def ModifiedMF(R):
     return CompositePotential(R, [interpShort, ExtendedMF], [0, 6.0 * bohr, 1e6])
 
 
-#==============================================                                                                                                                            
+#==============================================
 # Compilation of H-He potentials                                                                                                   
 #==============================================
 
@@ -465,12 +467,16 @@ LiHeVCSD = np.concatenate([
     LiHeVLong,
 ])
 
-LiHeCSDInterp = interp1d(
+# The source CSD points are unevenly spaced and have a large 8--9 a0 gap.
+# A natural cubic interpolant can overshoot between those points, producing
+# visible non-source wiggles in presentation plots. Akima preserves the
+# tabulated values while avoiding that cubic overshoot. The source data and
+# analytic tail are unchanged; this is only the documented interpolation
+# choice for the CSD representation.
+LiHeCSDInterp = Akima1DInterpolator(
     LiHeRCSD,
     LiHeVCSD,
-    kind="cubic",
-    bounds_error=False,
-    fill_value="extrapolate",
+    extrapolate=True,
 )
 
 def CSD(Rho):
@@ -531,3 +537,384 @@ LiHePotentials = {"CC-TZ"       : Makrides_TZ,
                   "CSD"         : CSD,
                   "KTTY"        : KTTY}
 
+
+#=====================================
+# Li-Li potentials
+#=====================================
+# Li-Li functions use AtomicTrit's convention: rho in eV^-1 and V in eV.
+_LiBohrAng = 0.529177210903
+_LiC6, _LiC8, _LiC10 = 1393.39, 83425.8, 7372100.0
+_LiExchange = (0.01288, 2.179, 1.259)
+_LiCalibratedDe = {"18a0": 333.7117460971, "20a0": 333.720748163294}
+
+
+@lru_cache(maxsize=1)
+def _LiLi2013MLRParameters():
+    """Read the Semczuk et al. 2013 triplet MLR parameters.
+
+    The stored long-range coefficients are in cm^-1 Angstrom^n and the
+    beta coefficients are dimensionless.  This is a separate analytic model
+    from the source-spline/Hermite reconstructions above.
+    """
+    data_path = os.path.join(path, "InputData", "LiLi_2013_MLR.csv")
+    table = pd.read_csv(data_path)
+    rows = table[table["state"].eq("a_3Sigma_u_plus")]
+    if rows.empty:
+        raise ValueError("2013 LiLi MLR triplet parameters are missing")
+    values = dict(zip(rows["parameter"], rows["value"]))
+    beta = sorted(
+        ((int(name[4:]), value) for name, value in values.items()
+         if name.startswith("beta")),
+        key=lambda item: item[0])
+    values["beta_coefficients"] = tuple(value for _, value in beta)
+    return values
+
+
+def _LiLi_MLR_Douketis_damping(R_A, m, rho_atom=0.54):
+    """Modified Douketis damping from Dattani--Le Roy Eq. (DSdamp).
+
+    The published triplet model uses s=-1, b_ds(-1)=3.30 and
+    c_ds(-1)=0.423.
+    """
+    b_ds = 3.30
+    c_ds = 0.423
+    x = rho_atom * np.asarray(R_A, dtype=float)
+    return (1.0 - np.exp(-b_ds*x/m - c_ds*x**2/np.sqrt(m)))**(m + 1)
+
+
+def _LiLi_Triplet_MLR2013(rho, damped=True):
+    """2013 Semczuk et al. analytic triplet MLR potential.
+
+    Input ``rho`` follows AtomicTrit convention (eV^-1); the returned value
+    is in eV.  With ``damped=True`` this is the published
+    MLR_5,3^8.0(3)-d form.  The undamped form is retained for a controlled
+    comparison.  Isotope effects enter through the reduced mass only.
+    """
+    pars = _LiLi2013MLRParameters()
+    R_a0 = np.asarray(rho, dtype=float) / BohrInEV
+    R_A = R_a0 * _LiBohrAng
+    De = float(pars["De"])
+    Re = float(pars["re"])
+    Rref = float(pars["Rref"])
+    p = int(pars["p"])
+    q = int(pars["q"])
+    C6 = float(pars["C6"])
+    C8 = float(pars["C8"])
+    C10 = float(pars["C10"])
+
+    def u_lr(R):
+        if damped:
+            return (_LiLi_MLR_Douketis_damping(R, 6, pars["rho"])*C6/R**6
+                    + _LiLi_MLR_Douketis_damping(R, 8, pars["rho"])*C8/R**8
+                    + _LiLi_MLR_Douketis_damping(R, 10, pars["rho"])*C10/R**10)
+        return C6/R**6 + C8/R**8 + C10/R**10
+
+    u_re = u_lr(Re)
+    beta_inf = np.log(2.0*De/u_re)
+    # Semczuk et al. Eq. (4): the reference-coordinate p variable controls
+    # the interpolation to beta_infinity, while the q variable is used in
+    # the beta polynomial.  These are not interchangeable with y_p^Re from
+    # Eq. (3).  Keeping the three coordinates explicit avoids silently
+    # changing the published MLR model.
+    y_eq = (R_A**p - Re**p)/(R_A**p + Re**p)
+    y_ref_p = (R_A**p - Rref**p)/(R_A**p + Rref**p)
+    y_ref_q = (R_A**q - Rref**q)/(R_A**q + Rref**q)
+    beta_poly = np.zeros_like(R_A, dtype=float)
+    for i, coefficient in enumerate(pars["beta_coefficients"]):
+        beta_poly += float(coefficient) * y_ref_q**i
+    beta = y_ref_p*beta_inf + (1.0-y_ref_p)*beta_poly
+    u = u_lr(R_A)
+    V_cm1 = De*(1.0 - (u/u_re)*np.exp(-beta*y_eq))**2 - De
+    out = V_cm1 * cmm1_in_eV
+    return out.item() if np.ndim(rho) == 0 else out
+
+
+def LiLi_Triplet_MLR2013(rho):
+    """Published damped 2013 Semczuk triplet MLR potential.
+
+    The damping prescription is the Dattani--Le Roy modified Douketis form
+    used for the a-state model in the 2013 analysis.
+    """
+    return _LiLi_Triplet_MLR2013(rho, damped=True)
+
+
+def LiLi_Triplet_MLR2013_Undamped(rho):
+    """Undamped control version of the 2013 triplet MLR potential."""
+    return _LiLi_Triplet_MLR2013(rho, damped=False)
+
+
+@lru_cache(maxsize=1)
+def _LiLi2013ExcitedMLRParameters():
+    table = pd.read_csv(os.path.join(path, "InputData", "LiLi_2013_MLR.csv"))
+    rows = table[table["state"].eq("c_1_3Sigma_g_plus")]
+    if rows.empty:
+        raise ValueError("2013 LiLi excited-state MLR parameters are missing")
+    values = dict(zip(rows["parameter"], rows["value"]))
+    beta = sorted(
+        ((int(name[6:]), value) for name, value in values.items()
+         if name.startswith("c_beta")), key=lambda item: item[0])
+    values["beta_coefficients"] = tuple(value for _, value in beta)
+    return values
+
+
+def LiLi_Excited_MLR2013(rho):
+    """2013 analytic MLR model for the excited 1^3Sigma_g+ state.
+
+    This is the undamped MLR_6,2^4.8(9) model from Semczuk et al. Table 7.
+    It is included to reproduce the photoassociation spectroscopy, not as an
+    atom-atom ground-state scattering potential.
+    """
+    pars = _LiLi2013ExcitedMLRParameters()
+    R_a0 = np.asarray(rho, dtype=float) / BohrInEV
+    R_A = R_a0 * _LiBohrAng
+    De = float(pars["c_De"])
+    Re = float(pars["c_re"])
+    Rref = float(pars["c_Rref"])
+    p = int(pars["c_p"])
+    q = int(pars["c_q"])
+    C3, C6, C8 = (float(pars[key]) for key in ("c_C3", "c_C6", "c_C8"))
+
+    def u_lr(R):
+        return C3/R**3 + C6/R**6 + C8/R**8
+
+    u_re = u_lr(Re)
+    beta_inf = np.log(2.0*De/u_re)
+    y_eq = (R_A**p - Re**p)/(R_A**p + Re**p)
+    y_ref_p = (R_A**p - Rref**p)/(R_A**p + Rref**p)
+    y_ref_q = (R_A**q - Rref**q)/(R_A**q + Rref**q)
+    beta_poly = np.zeros_like(R_A, dtype=float)
+    for i, coefficient in enumerate(pars["beta_coefficients"]):
+        beta_poly += float(coefficient) * y_ref_q**i
+    beta = y_ref_p*beta_inf + (1.0-y_ref_p)*beta_poly
+    V_cm1 = De*(1.0 - (u_lr(R_A)/u_re)*np.exp(-beta*y_eq))**2 - De
+    out = V_cm1*cmm1_in_eV
+    return out.item() if np.ndim(rho) == 0 else out
+
+
+def _LiTail(R, exchange_sign=1):
+    R = np.asarray(R, dtype=float)
+    dispersion = -(_LiC6/R**6 + _LiC8/R**8 + _LiC10/R**10)
+    A, n, b = _LiExchange
+    exchange = A * R**n * np.exp(-b*R)
+    return (dispersion + exchange_sign*exchange) * HartreeInEV
+
+
+def _LiTailDerivative(R, exchange_sign=1):
+    R = np.asarray(R, dtype=float)
+    dispersion = 6*_LiC6/R**7 + 8*_LiC8/R**9 + 10*_LiC10/R**11
+    A, n, b = _LiExchange
+    exchange = A * R**n * np.exp(-b*R) * (n/R - b)
+    return (dispersion + exchange_sign*exchange) * HartreeInEV
+
+
+def _LiTripletSourcePoints(de_cm1, wall):
+    points = []
+    for R, V in zip(np.arange(3., 6.01, .5),
+                    _lili_data.TRIPLET_WALLS[wall]):
+        points.append((R, V*HartreeInEV))
+    for _, energy, Rminus, Rplus in _lili_data.triplet_rkr():
+        V = (energy-de_cm1)*cmm1_in_eV
+        points.extend(((Rminus/_LiBohrAng, V), (Rplus/_LiBohrAng, V)))
+    points.append((4.188727/_LiBohrAng, -de_cm1*cmm1_in_eV))
+    return np.asarray(sorted(points), dtype=float)
+
+
+def LiLiTripletSourcePoints(de_cm1=333.74, wall="OK-OVC"):
+    """Return Li-Li triplet source points as ``(R [a0], V [eV])``."""
+    if wall not in _lili_data.TRIPLET_WALLS:
+        raise ValueError("unknown Li-Li inner-wall column: %s" % wall)
+    return _LiTripletSourcePoints(de_cm1, wall)
+
+
+def _LiPotential(rho, points, tail_start, exchange_sign):
+    R = np.asarray(rho, dtype=float)/BohrInEV
+    x, y = points[:, 0], points[:, 1]
+    spline = CubicSpline(x, y, bc_type="natural", extrapolate=False)
+    source_end = x[-1]
+    if tail_start <= source_end:
+        raise ValueError("Li-Li tail attachment must exceed source endpoint")
+    bridge = CubicHermiteSpline(
+        [source_end, tail_start],
+        [y[-1], _LiTail(tail_start, exchange_sign)],
+        [spline(source_end, 1), _LiTailDerivative(tail_start, exchange_sign)],
+    )
+    R = np.atleast_1d(R)
+    source = R <= source_end
+    bridge_region = (R > source_end) & (R <= tail_start)
+    V = np.empty_like(R)
+    V[source] = spline(R[source])
+    V[bridge_region] = bridge(R[bridge_region])
+    V[~(source | bridge_region)] = _LiTail(R[~(source | bridge_region)], exchange_sign)
+    return V[0].item() if np.ndim(rho) == 0 else V
+
+
+def _LiTriplet(rho, de_cm1, tail_start):
+    return _LiPotential(rho, _LiTripletSourcePoints(de_cm1, "OK-OVC"),
+                        tail_start, +1)
+
+
+def LiLi_Triplet_18a0(rho):
+    return _LiTriplet(rho, _LiCalibratedDe["18a0"], 18.)
+
+
+def LiLi_Triplet_20a0(rho):
+    return _LiTriplet(rho, _LiCalibratedDe["20a0"], 20.)
+
+
+def LiLi_Triplet_Nominal(rho):
+    return _LiTriplet(rho, 333.74, 20.)
+
+
+# Historical Cote--Dalgarno--Jamieson 7Li triplet reconstructions.  These are
+# kept separate from the updated Li6-source-data variants above.
+_CoteC6, _CoteC8, _CoteC10 = 1388.0, 83230.0, 7348000.0
+_CoteDe = 333.396
+# Historical OK--OVC short-range wall used by the validated Côté comparison.
+# The tabulated values are Hartree; the public potential API returns eV.
+_CoteWallR = np.arange(3.0, 6.01, 0.5)
+_CoteWallV_Eh = np.array([
+    0.105985, 0.065544, 0.038288, 0.021133,
+    0.010850, 0.004920, 0.001637,
+])
+
+
+def _CoteTail(R):
+    R = np.asarray(R, dtype=float)
+    J = 0.01288 * R**2.179 * np.exp(-1.259 * R)
+    # Dispersion and exchange are tabulated in atomic units; convert the
+    # returned potential to the eV convention used by AtomicTrit.
+    return HartreeInEV * (-(
+        _CoteC6/R**6 + _CoteC8/R**8 + _CoteC10/R**10) + J)
+
+
+def _CoteTailDerivative(R):
+    R = np.asarray(R, dtype=float)
+    J = 0.01288 * R**2.179 * np.exp(-1.259 * R)
+    return HartreeInEV * (6*_CoteC6/R**7 + 8*_CoteC8/R**9
+            + 10*_CoteC10/R**11 + J*(2.179/R - 1.259))
+
+
+@lru_cache(maxsize=1)
+def LiLiCote1994SourcePoints():
+    """Return the historical 7Li Cote wall/RKR source points in a.u.
+
+    The SMM short-range numbers cited by Cote are not printed in the supplied
+    paper.  The stored Regan/KRR wall data are therefore the documented
+    fallback used by the historical validation notebook.
+    """
+    points = list(zip(_CoteWallR, _CoteWallV_Eh * HartreeInEV))
+    data_path = os.path.join(path, "InputData")
+    rkr = pd.read_csv(os.path.join(data_path, "LiLi_Linton1989.csv"))
+    rkr = rkr[rkr["isotope"].eq("7-7")]
+    for _, row in rkr.iterrows():
+        V = (float(row["G_cm-1"]) - _CoteDe) * cmm1_in_eV
+        points.extend([(float(row["Rmin_A"])/_LiBohrAng, V),
+                       (float(row["Rmax_A"])/_LiBohrAng, V)])
+    points.append((4.1711/_LiBohrAng, -_CoteDe*cmm1_in_eV))
+    return np.asarray(sorted(points), dtype=float)
+
+
+@lru_cache(maxsize=2)
+def _CoteEvaluator(analytic_knots=False):
+    source = LiLiCote1994SourcePoints()
+    x, y = source[:, 0], source[:, 1]
+    source_end = x[-1]
+    if analytic_knots:
+        knots = np.array([18.0, 24.0, 30.0])
+        xx = np.r_[x, knots]
+        yy = np.r_[y, _CoteTail(knots)]
+        order = np.argsort(xx)
+        spline = CubicSpline(xx[order], yy[order],
+                             bc_type=((2, 0.0),
+                                      (1, float(_CoteTailDerivative(30.0)))),
+                             extrapolate=False)
+        def value(R):
+            R = np.asarray(R, dtype=float)
+            q = np.atleast_1d(R)
+            out = np.where(q <= 30.0, spline(q), _CoteTail(q))
+            return float(out[0]) if np.ndim(R) == 0 else out
+        return value
+    spline = CubicSpline(x, y, bc_type="natural", extrapolate=False)
+    bridge = CubicHermiteSpline(
+        [source_end, 18.0], [y[-1], float(_CoteTail(18.0))],
+        [float(spline(source_end, 1)), float(_CoteTailDerivative(18.0))])
+    def value(R):
+        R = np.asarray(R, dtype=float)
+        q = np.atleast_1d(R)
+        out = np.empty_like(q)
+        source_region = q <= source_end
+        bridge_region = (q > source_end) & (q <= 18.0)
+        out[source_region] = spline(q[source_region])
+        out[bridge_region] = bridge(q[bridge_region])
+        out[~(source_region | bridge_region)] = _CoteTail(q[~(source_region | bridge_region)])
+        return float(out[0]) if np.ndim(R) == 0 else out
+    return value
+
+
+def _CotePotential(rho, analytic_knots=False):
+    # Public AtomicTrit potential functions receive rho in eV^-1, while the
+    # historical source tables and analytic tail use R in a0.
+    R = np.asarray(rho, dtype=float) / BohrInEV
+    return _CoteEvaluator(bool(analytic_knots))(R)
+
+
+def LiLi_Cote1994_18a0_Hermite(rho):
+    """Historical Cote Li7 reconstruction with a natural-spline/Hermite join."""
+    return _CotePotential(rho, analytic_knots=False)
+
+
+def LiLi_Cote1994_18a0_AnalyticTailKnots(rho):
+    """Historical Cote Li7 reconstruction with 18/24/30-a0 tail knots."""
+    return _CotePotential(rho, analytic_knots=True)
+
+
+def LiLiSingletSourcePoints(de_cm1=8516.70):
+    """Return corrected Barakat Table 4 and selected inner-wall knots."""
+    data_path = os.path.join(path, "InputData")
+    table = pd.read_csv(os.path.join(data_path, "LiLi_Barakat1986.csv"))
+    points = [(r/_LiBohrAng, (e-de_cm1)*cmm1_in_eV)
+              for e, r in zip(table["E_cm-1"], table["R1_A"])]
+    points += [(r/_LiBohrAng, (e-de_cm1)*cmm1_in_eV)
+               for e, r in zip(table["E_cm-1"], table["R2_A"])]
+    short = pd.read_csv(os.path.join(data_path, "LiLi_Cote1994_Table2.csv"))
+    short = short[short["state"].eq("singlet")]
+    points += list(zip(short["R_a0"], short["V_Eh"]*HartreeInEV))
+    points.append((2.673247/_LiBohrAng, -de_cm1*cmm1_in_eV))
+    return np.asarray(sorted(points), dtype=float)
+
+
+def LiLi_Singlet_30a0(rho):
+    """Provisional X 1Sigma_g+ reconstruction with a 30-a0 tail bridge."""
+    return _LiPotential(rho, LiLiSingletSourcePoints(), 30., -1)
+
+
+LiLiPotentialMetadata = {
+    "18a0_natural_Hermite": {
+        "state": "a 3Sigma_u+ triplet", "De_cm-1": _LiCalibratedDe["18a0"],
+        "tail_start_a0": 18.0, "wall": "OK-OVC",
+        "source": "Zemke--Stwalley Table VI + paper-66 OK-OVC wall",
+    },
+    "20a0_natural_Hermite": {
+        "state": "a 3Sigma_u+ triplet", "De_cm-1": _LiCalibratedDe["20a0"],
+        "tail_start_a0": 20.0, "wall": "OK-OVC",
+        "source": "Zemke--Stwalley Table VI + paper-66 OK-OVC wall",
+    },
+    "singlet_30a0_provisional": {
+        "state": "X 1Sigma_g+ singlet", "De_cm-1": 8516.70,
+        "tail_start_a0": 30.0, "wall": "Konowalow--Olson + SMM",
+        "source": "Barakat Table 4 with Cote corrections",
+    },
+}
+
+LiLiTripletPotentials = {
+    "18a0_natural_Hermite": LiLi_Triplet_18a0,
+    "20a0_natural_Hermite": LiLi_Triplet_20a0,
+    "nominal_20a0_natural_Hermite": LiLi_Triplet_Nominal,
+}
+
+LiLiCoteTripletPotentials = {
+    "18a0_Hermite": LiLi_Cote1994_18a0_Hermite,
+    "18a0_analytic_tail_knots_switch30": LiLi_Cote1994_18a0_AnalyticTailKnots,
+}
+
+LiLiSingletPotentials = {"30a0_provisional": LiLi_Singlet_30a0}
